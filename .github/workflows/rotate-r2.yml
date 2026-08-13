@@ -3,17 +3,34 @@ name: Rotate R2 Credentials
 on:
   workflow_dispatch:
 
+concurrency:
+  group: r2-rotation
+  cancel-in-progress: false
+
 permissions:
   contents: read
   id-token: write
+
+env:
+  SECRET_NAME: rot-test-r2-creds
 
 jobs:
   rotate:
     runs-on: ubuntu-latest
 
     steps:
+
+      # ------------------------------------------------------------
+      # 1. CHECKOUT
+      # ------------------------------------------------------------
+
       - name: Checkout
         uses: actions/checkout@v4
+
+
+      # ------------------------------------------------------------
+      # 2. AUTHENTICATE GITHUB -> GCP USING WIF
+      # ------------------------------------------------------------
 
       - name: Authenticate to GCP
         uses: google-github-actions/auth@v2
@@ -21,11 +38,16 @@ jobs:
           workload_identity_provider: projects/495126650076/locations/global/workloadIdentityPools/gh-pool/providers/gh-provider
           service_account: rot-test-sa@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
 
+
       - name: Setup gcloud
         uses: google-github-actions/setup-gcloud@v2
 
+
+      # ------------------------------------------------------------
+      # 3. GET CLOUDFLARE R2 PERMISSION IDS
+      # ------------------------------------------------------------
+
       - name: Get R2 permission IDs
-        id: permissions
         shell: bash
         env:
           CF_CTRL: ${{ secrets.CF_CTRL }}
@@ -38,18 +60,36 @@ jobs:
             "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/tokens/permission_groups?per_page=200")
 
           READ=$(echo "$PG" | jq -r \
-            '.result[] | select(.name=="Workers R2 Storage Bucket Item Read") | .id')
+            '.result[] |
+             select(.name=="Workers R2 Storage Bucket Item Read") |
+             .id')
 
           WRITE=$(echo "$PG" | jq -r \
-            '.result[] | select(.name=="Workers R2 Storage Bucket Item Write") | .id')
+            '.result[] |
+             select(.name=="Workers R2 Storage Bucket Item Write") |
+             .id')
 
-          test -n "$READ"
-          test "$READ" != "null"
-          test -n "$WRITE"
-          test "$WRITE" != "null"
+          if [ -z "$READ" ] || [ "$READ" = "null" ]; then
+            echo "::error::R2 Read permission ID not found"
+            exit 1
+          fi
+
+          if [ -z "$WRITE" ] || [ "$WRITE" = "null" ]; then
+            echo "::error::R2 Write permission ID not found"
+            exit 1
+          fi
 
           echo "READ=$READ" >> "$GITHUB_ENV"
           echo "WRITE=$WRITE" >> "$GITHUB_ENV"
+
+          echo "R2 permission IDs found"
+
+
+      # ------------------------------------------------------------
+      # 4. READ CURRENT CREDENTIAL
+      #
+      # We need the current token ID for visibility/reference.
+      # ------------------------------------------------------------
 
       - name: Read current credential
         shell: bash
@@ -59,14 +99,29 @@ jobs:
           set -euo pipefail
 
           CURRENT=$(gcloud secrets versions access latest \
-            --secret=rot-test-r2-creds \
+            --secret="$SECRET_NAME" \
             --project="$GCP_PROJECT_ID")
 
           OLD_TOKEN_ID=$(printf '%s\n' "$CURRENT" \
             | sed -n 's/^AWS_ACCESS_KEY_ID=//p')
 
+          if [ -z "$OLD_TOKEN_ID" ]; then
+            echo "::error::Unable to determine current R2 token ID"
+            exit 1
+          fi
+
           echo "::add-mask::$OLD_TOKEN_ID"
+
           echo "OLD_TOKEN_ID=$OLD_TOKEN_ID" >> "$GITHUB_ENV"
+
+          echo "Current credential found"
+
+
+      # ------------------------------------------------------------
+      # 5. CREATE NEW CLOUDFLARE R2 TOKEN
+      #
+      # Token expires automatically after 30 days.
+      # ------------------------------------------------------------
 
       - name: Create new 30-day R2 credential
         shell: bash
@@ -78,7 +133,10 @@ jobs:
           set -euo pipefail
 
           EXPIRES_ON=$(date -u -d '+30 days' '+%Y-%m-%dT%H:%M:%SZ')
+
           TOKEN_NAME="r2-${R2_BUCKET}-$(date -u '+%Y%m%d%H%M%S')"
+
+          RESOURCE="com.cloudflare.edge.r2.bucket.${CF_ACCOUNT_ID}_default_${R2_BUCKET}"
 
           RESP=$(curl -fsS -X POST \
             -H "Authorization: Bearer $CF_CTRL" \
@@ -88,21 +146,23 @@ jobs:
               --arg name "$TOKEN_NAME" \
               --arg read "$READ" \
               --arg write "$WRITE" \
-              --arg resource "com.cloudflare.edge.r2.bucket.${CF_ACCOUNT_ID}_default_${R2_BUCKET}" \
+              --arg resource "$RESOURCE" \
               --arg expires "$EXPIRES_ON" \
               '{
                 name: $name,
                 expires_on: $expires,
-                policies: [{
-                  effect: "allow",
-                  permission_groups: [
-                    {id: $read},
-                    {id: $write}
-                  ],
-                  resources: {
-                    ($resource): "*"
+                policies: [
+                  {
+                    effect: "allow",
+                    permission_groups: [
+                      { id: $read },
+                      { id: $write }
+                    ],
+                    resources: {
+                      ($resource): "*"
+                    }
                   }
-                }]
+                ]
               }'
             )")
 
@@ -110,14 +170,30 @@ jobs:
 
           if [ "$SUCCESS" != "true" ]; then
             echo "$RESP" | jq '{success, errors, messages}'
+            echo "::error::Cloudflare failed to create R2 credential"
             exit 1
           fi
 
           NEW_TOKEN_ID=$(echo "$RESP" | jq -r '.result.id')
           NEW_TOKEN_VALUE=$(echo "$RESP" | jq -r '.result.value')
 
+          if [ -z "$NEW_TOKEN_ID" ] || [ "$NEW_TOKEN_ID" = "null" ]; then
+            echo "::error::Cloudflare returned no token ID"
+            exit 1
+          fi
+
+          if [ -z "$NEW_TOKEN_VALUE" ] || [ "$NEW_TOKEN_VALUE" = "null" ]; then
+            echo "::error::Cloudflare returned no token value"
+            exit 1
+          fi
+
+          # R2 S3 secret = SHA256(raw Cloudflare token value)
+
           NEW_SECRET_ACCESS_KEY=$(printf '%s' "$NEW_TOKEN_VALUE" \
-            | sha256sum | cut -d' ' -f1)
+            | sha256sum \
+            | cut -d' ' -f1)
+
+          # Mask EVERYTHING sensitive before putting into GITHUB_ENV
 
           echo "::add-mask::$NEW_TOKEN_ID"
           echo "::add-mask::$NEW_TOKEN_VALUE"
@@ -127,14 +203,24 @@ jobs:
           echo "NEW_TOKEN_VALUE=$NEW_TOKEN_VALUE" >> "$GITHUB_ENV"
           echo "NEW_SECRET_ACCESS_KEY=$NEW_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
 
-          echo "New credential created; expires $EXPIRES_ON"
+          echo "New R2 credential created"
+          echo "Expiration: $EXPIRES_ON"
 
-      - name: Test new R2 credential
+
+      # ------------------------------------------------------------
+      # 6. VERIFY NEW CREDENTIAL BEFORE PUBLISHING
+      #
+      # Retry because newly-created credentials may need a few
+      # seconds before becoming usable.
+      # ------------------------------------------------------------
+
+      - name: Verify candidate R2 credential
         shell: bash
         env:
           AWS_DEFAULT_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+
           CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
         run: |
@@ -143,17 +229,55 @@ jobs:
           export AWS_ACCESS_KEY_ID="$NEW_TOKEN_ID"
           export AWS_SECRET_ACCESS_KEY="$NEW_SECRET_ACCESS_KEY"
 
+          ENDPOINT="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
           PROBE="rotation-probe-${GITHUB_RUN_ID}.txt"
 
-          echo "R2 credential rotation validation" > "/tmp/$PROBE"
+          echo "R2 credential validation" > "/tmp/$PROBE"
 
-          aws s3 cp "/tmp/$PROBE" \
-            "s3://$R2_BUCKET/$PROBE" \
-            --endpoint-url "https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          ok=0
+
+          for i in 1 2 3 4 5 6; do
+
+            echo "Credential validation attempt $i"
+
+            if aws s3 cp \
+              "/tmp/$PROBE" \
+              "s3://$R2_BUCKET/$PROBE" \
+              --endpoint-url "$ENDPOINT"
+            then
+              ok=1
+              break
+            fi
+
+            echo "Attempt $i failed; retrying in 5 seconds"
+            sleep 5
+
+          done
+
+          if [ "$ok" != "1" ]; then
+            echo "::error::Candidate R2 credential never became usable"
+            exit 1
+          fi
+
+          # Cleanup probe object
 
           aws s3 rm \
             "s3://$R2_BUCKET/$PROBE" \
-            --endpoint-url "https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+            --endpoint-url "$ENDPOINT"
+
+          echo "Candidate credential verified successfully"
+
+
+      # ------------------------------------------------------------
+      # 7. PUBLISH NEW SECRET MANAGER VERSION
+      #
+      # IMPORTANT:
+      # We store RAW Cloudflare token value.
+      #
+      # Consumer derives:
+      # AWS_SECRET_ACCESS_KEY = SHA256(raw value)
+      # ------------------------------------------------------------
 
       - name: Publish new GCP Secret Manager version
         shell: bash
@@ -165,8 +289,223 @@ jobs:
           printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' \
             "$NEW_TOKEN_ID" \
             "$NEW_TOKEN_VALUE" \
-            | gcloud secrets versions add rot-test-r2-creds \
-                --project="$GCP_PROJECT_ID" \
-                --data-file=-
+          | gcloud secrets versions add "$SECRET_NAME" \
+              --project="$GCP_PROJECT_ID" \
+              --data-file=-
 
           echo "New Secret Manager version published"
+
+
+      # ------------------------------------------------------------
+      # 8. VERIFY THE PUBLISHED VERSION
+      #
+      # This intentionally re-fetches "latest".
+      #
+      # We are NOT testing the in-memory candidate anymore.
+      # We're testing what consumers will actually retrieve.
+      # ------------------------------------------------------------
+
+      - name: Verify published Secret Manager credential
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+
+          CREDS=$(gcloud secrets versions access latest \
+            --secret="$SECRET_NAME" \
+            --project="$GCP_PROJECT_ID")
+
+          ACCESS_KEY_ID=$(printf '%s\n' "$CREDS" \
+            | sed -n 's/^AWS_ACCESS_KEY_ID=//p')
+
+          TOKEN_VALUE=$(printf '%s\n' "$CREDS" \
+            | sed -n 's/^AWS_SECRET_ACCESS_KEY=//p')
+
+          SECRET_ACCESS_KEY=$(printf '%s' "$TOKEN_VALUE" \
+            | sha256sum \
+            | cut -d' ' -f1)
+
+          echo "::add-mask::$ACCESS_KEY_ID"
+          echo "::add-mask::$TOKEN_VALUE"
+          echo "::add-mask::$SECRET_ACCESS_KEY"
+
+          export AWS_ACCESS_KEY_ID="$ACCESS_KEY_ID"
+          export AWS_SECRET_ACCESS_KEY="$SECRET_ACCESS_KEY"
+
+          aws s3 ls \
+            "s3://$R2_BUCKET" \
+            --endpoint-url \
+            "https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          echo "Published credential verified successfully"
+
+
+      # ------------------------------------------------------------
+      # GITHUB SECRET UPDATE WILL GO HERE LATER
+      #
+      # New credential
+      #       |
+      #       +--> GCP Secret Manager   DONE
+      #       |
+      #       +--> GitHub Secret        NEXT PHASE
+      #
+      # IMPORTANT:
+      # Revocation must eventually happen only AFTER both destinations
+      # are updated successfully.
+      # ------------------------------------------------------------
+
+
+      # ------------------------------------------------------------
+      # 9. REVOKE THIRD-NEWEST CLOUDFLARE TOKEN
+      #
+      # Desired state:
+      #
+      # newest       = LIVE
+      # second       = LIVE rollback
+      # third        = revoked / history
+      #
+      # If fewer than 3 versions exist, nothing is revoked.
+      # ------------------------------------------------------------
+
+      - name: Revoke third-newest Cloudflare token
+        shell: bash
+        env:
+          CF_CTRL: ${{ secrets.CF_CTRL }}
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          OLD_VERSION=$(gcloud secrets versions list "$SECRET_NAME" \
+            --project="$GCP_PROJECT_ID" \
+            --filter="state=ENABLED" \
+            --sort-by="~createTime" \
+            --format="value(name)" \
+            | sed -n '3p')
+
+          if [ -z "$OLD_VERSION" ]; then
+            echo "Fewer than 3 enabled Secret Manager versions."
+            echo "Nothing to revoke."
+            exit 0
+          fi
+
+          echo "Historical Secret Manager version selected: $OLD_VERSION"
+
+          OLD_CREDS=$(gcloud secrets versions access "$OLD_VERSION" \
+            --secret="$SECRET_NAME" \
+            --project="$GCP_PROJECT_ID")
+
+          OLD_TOKEN_ID=$(printf '%s\n' "$OLD_CREDS" \
+            | sed -n 's/^AWS_ACCESS_KEY_ID=//p')
+
+          if [ -z "$OLD_TOKEN_ID" ]; then
+            echo "::error::Unable to extract old Cloudflare token ID"
+            exit 1
+          fi
+
+          echo "::add-mask::$OLD_TOKEN_ID"
+
+          # Don't ever revoke the new token accidentally
+
+          if [ "$OLD_TOKEN_ID" = "$NEW_TOKEN_ID" ]; then
+            echo "::error::Safety check failed: attempted to revoke current token"
+            exit 1
+          fi
+
+          RESULT=$(curl -sS -X DELETE \
+            -H "Authorization: Bearer $CF_CTRL" \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/tokens/$OLD_TOKEN_ID")
+
+          SUCCESS=$(echo "$RESULT" | jq -r '.success')
+
+          echo "$RESULT" | jq '{success, errors}'
+
+          if [ "$SUCCESS" != "true" ]; then
+            echo "::error::Failed to revoke historical Cloudflare token"
+            exit 1
+          fi
+
+          echo "Historical Cloudflare token revoked"
+
+
+      # ------------------------------------------------------------
+      # 10. KEEP ONLY NEWEST THREE ENABLED SECRET MANAGER VERSIONS
+      #
+      # We DISABLE old versions rather than destroy them.
+      # ------------------------------------------------------------
+
+      - name: Keep newest three Secret Manager versions
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          OLD_VERSIONS=$(gcloud secrets versions list "$SECRET_NAME" \
+            --project="$GCP_PROJECT_ID" \
+            --filter="state=ENABLED" \
+            --sort-by="~createTime" \
+            --format="value(name)" \
+            | tail -n +4)
+
+          if [ -z "$OLD_VERSIONS" ]; then
+            echo "Three or fewer enabled versions."
+            echo "Nothing to disable."
+            exit 0
+          fi
+
+          while read -r version; do
+
+            [ -z "$version" ] && continue
+
+            echo "Disabling old Secret Manager version: $version"
+
+            gcloud secrets versions disable "$version" \
+              --secret="$SECRET_NAME" \
+              --project="$GCP_PROJECT_ID" \
+              --quiet
+
+          done <<< "$OLD_VERSIONS"
+
+          echo "Secret Manager retention complete"
+
+
+      # ------------------------------------------------------------
+      # 11. SUMMARY
+      # ------------------------------------------------------------
+
+      - name: Rotation summary
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          echo "===================================="
+          echo "R2 credential rotation successful"
+          echo "===================================="
+
+          echo
+          echo "Enabled Secret Manager versions:"
+          echo
+
+          gcloud secrets versions list "$SECRET_NAME" \
+            --project="$GCP_PROJECT_ID" \
+            --filter="state=ENABLED" \
+            --sort-by="~createTime" \
+            --format="table(name,state,createTime)"
+
+          echo
+          echo "Current policy:"
+          echo "  newest       -> live/current"
+          echo "  second       -> live/rollback"
+          echo "  third        -> history; CF token revoked"
+          echo "  older        -> disabled"
