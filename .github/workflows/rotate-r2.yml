@@ -442,7 +442,7 @@ jobs:
       # We DISABLE old versions rather than destroy them.
       # ------------------------------------------------------------
 
-      - name: Keep newest three Secret Manager versions
+      - name: Keep only newest three Secret Manager versions
         shell: bash
         env:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
@@ -458,7 +458,7 @@ jobs:
 
           if [ -z "$OLD_VERSIONS" ]; then
             echo "Three or fewer enabled versions."
-            echo "Nothing to disable."
+            echo "Nothing to destroy."
             exit 0
           fi
 
@@ -466,9 +466,9 @@ jobs:
 
             [ -z "$version" ] && continue
 
-            echo "Disabling old Secret Manager version: $version"
+            echo "Destroying old Secret Manager version: $version"
 
-            gcloud secrets versions disable "$version" \
+            gcloud secrets versions destroy "$version" \
               --secret="$SECRET_NAME" \
               --project="$GCP_PROJECT_ID" \
               --quiet
