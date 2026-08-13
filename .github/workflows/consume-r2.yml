@@ -1,0 +1,61 @@
+name: Test R2 Credentials
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test-r2:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/495126650076/locations/global/workloadIdentityPools/gh-pool/providers/gh-provider
+          service_account: rot-test-sa@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Fetch R2 credential
+        shell: bash
+        run: |
+          CREDS="$(gcloud secrets versions access latest \
+            --secret=rot-test-r2-creds \
+            --project='${{ vars.GCP_PROJECT_ID }}')"
+
+          ACCESS_KEY_ID="$(printf '%s\n' "$CREDS" \
+            | sed -n 's/^AWS_ACCESS_KEY_ID=//p')"
+
+          TOKEN_VALUE="$(printf '%s\n' "$CREDS" \
+            | sed -n 's/^AWS_SECRET_ACCESS_KEY=//p')"
+
+          SECRET_ACCESS_KEY="$(printf '%s' "$TOKEN_VALUE" \
+            | sha256sum \
+            | cut -d' ' -f1)"
+
+          echo "::add-mask::$ACCESS_KEY_ID"
+          echo "::add-mask::$TOKEN_VALUE"
+          echo "::add-mask::$SECRET_ACCESS_KEY"
+
+          echo "AWS_ACCESS_KEY_ID=$ACCESS_KEY_ID" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
+
+      - name: Test R2 access
+        shell: bash
+        env:
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          aws s3 ls "s3://$R2_BUCKET" \
+            --endpoint-url "https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
