@@ -1,0 +1,172 @@
+name: Rotate R2 Credentials
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rotate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/495126650076/locations/global/workloadIdentityPools/gh-pool/providers/gh-provider
+          service_account: rot-test-sa@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Get R2 permission IDs
+        id: permissions
+        shell: bash
+        env:
+          CF_CTRL: ${{ secrets.CF_CTRL }}
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          PG=$(curl -fsS \
+            -H "Authorization: Bearer $CF_CTRL" \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/tokens/permission_groups?per_page=200")
+
+          READ=$(echo "$PG" | jq -r \
+            '.result[] | select(.name=="Workers R2 Storage Bucket Item Read") | .id')
+
+          WRITE=$(echo "$PG" | jq -r \
+            '.result[] | select(.name=="Workers R2 Storage Bucket Item Write") | .id')
+
+          test -n "$READ"
+          test "$READ" != "null"
+          test -n "$WRITE"
+          test "$WRITE" != "null"
+
+          echo "READ=$READ" >> "$GITHUB_ENV"
+          echo "WRITE=$WRITE" >> "$GITHUB_ENV"
+
+      - name: Read current credential
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          CURRENT=$(gcloud secrets versions access latest \
+            --secret=rot-test-r2-creds \
+            --project="$GCP_PROJECT_ID")
+
+          OLD_TOKEN_ID=$(printf '%s\n' "$CURRENT" \
+            | sed -n 's/^AWS_ACCESS_KEY_ID=//p')
+
+          echo "::add-mask::$OLD_TOKEN_ID"
+          echo "OLD_TOKEN_ID=$OLD_TOKEN_ID" >> "$GITHUB_ENV"
+
+      - name: Create new 30-day R2 credential
+        shell: bash
+        env:
+          CF_CTRL: ${{ secrets.CF_CTRL }}
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+
+          EXPIRES_ON=$(date -u -d '+30 days' '+%Y-%m-%dT%H:%M:%SZ')
+          TOKEN_NAME="r2-${R2_BUCKET}-$(date -u '+%Y%m%d%H%M%S')"
+
+          RESP=$(curl -fsS -X POST \
+            -H "Authorization: Bearer $CF_CTRL" \
+            -H "Content-Type: application/json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/tokens" \
+            -d "$(jq -n \
+              --arg name "$TOKEN_NAME" \
+              --arg read "$READ" \
+              --arg write "$WRITE" \
+              --arg resource "com.cloudflare.edge.r2.bucket.${CF_ACCOUNT_ID}_default_${R2_BUCKET}" \
+              --arg expires "$EXPIRES_ON" \
+              '{
+                name: $name,
+                expires_on: $expires,
+                policies: [{
+                  effect: "allow",
+                  permission_groups: [
+                    {id: $read},
+                    {id: $write}
+                  ],
+                  resources: {
+                    ($resource): "*"
+                  }
+                }]
+              }'
+            )")
+
+          SUCCESS=$(echo "$RESP" | jq -r '.success')
+
+          if [ "$SUCCESS" != "true" ]; then
+            echo "$RESP" | jq '{success, errors, messages}'
+            exit 1
+          fi
+
+          NEW_TOKEN_ID=$(echo "$RESP" | jq -r '.result.id')
+          NEW_TOKEN_VALUE=$(echo "$RESP" | jq -r '.result.value')
+
+          NEW_SECRET_ACCESS_KEY=$(printf '%s' "$NEW_TOKEN_VALUE" \
+            | sha256sum | cut -d' ' -f1)
+
+          echo "::add-mask::$NEW_TOKEN_ID"
+          echo "::add-mask::$NEW_TOKEN_VALUE"
+          echo "::add-mask::$NEW_SECRET_ACCESS_KEY"
+
+          echo "NEW_TOKEN_ID=$NEW_TOKEN_ID" >> "$GITHUB_ENV"
+          echo "NEW_TOKEN_VALUE=$NEW_TOKEN_VALUE" >> "$GITHUB_ENV"
+          echo "NEW_SECRET_ACCESS_KEY=$NEW_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
+
+          echo "New credential created; expires $EXPIRES_ON"
+
+      - name: Test new R2 credential
+        shell: bash
+        env:
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+
+          export AWS_ACCESS_KEY_ID="$NEW_TOKEN_ID"
+          export AWS_SECRET_ACCESS_KEY="$NEW_SECRET_ACCESS_KEY"
+
+          PROBE="rotation-probe-${GITHUB_RUN_ID}.txt"
+
+          echo "R2 credential rotation validation" > "/tmp/$PROBE"
+
+          aws s3 cp "/tmp/$PROBE" \
+            "s3://$R2_BUCKET/$PROBE" \
+            --endpoint-url "https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          aws s3 rm \
+            "s3://$R2_BUCKET/$PROBE" \
+            --endpoint-url "https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+      - name: Publish new GCP Secret Manager version
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' \
+            "$NEW_TOKEN_ID" \
+            "$NEW_TOKEN_VALUE" \
+            | gcloud secrets versions add rot-test-r2-creds \
+                --project="$GCP_PROJECT_ID" \
+                --data-file=-
+
+          echo "New Secret Manager version published"
