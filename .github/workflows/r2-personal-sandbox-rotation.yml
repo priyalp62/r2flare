@@ -1,0 +1,144 @@
+name: Personal R2 Rotation Sandbox
+
+# Manual only: this workflow has no push or schedule trigger.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run dry-run/canary first; bootstrap creates the initial pair; promote changes it'
+        required: true
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - canary
+          - bootstrap
+          - verify-live
+          - promote
+          - rollback
+
+      scope:
+        description: 'Nonprod covers devel + staging with one credential; production is separate'
+        required: true
+        type: choice
+        default: devel
+        options:
+          - devel
+          - staging
+          - nonprod
+          - production
+          - all
+
+permissions:
+  contents: read
+
+jobs:
+  nonprod:
+    if: >-
+      ${{
+        inputs.scope == 'devel' || inputs.scope == 'staging' ||
+        inputs.scope == 'nonprod' || inputs.scope == 'all'
+      }}
+
+    name: ${{ inputs.mode }} (${{ inputs.scope == 'all' && 'nonprod' || inputs.scope }})
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 30
+
+    concurrency:
+      group: personal-r2-sandbox-credentials
+      cancel-in-progress: false
+
+    env:
+      R2_SANDBOX_MODE: ${{ inputs.mode }}
+
+      R2_SANDBOX_SCOPE: ${{ inputs.scope == 'all' && 'nonprod' || inputs.scope }}
+
+      R2_SANDBOX_TOKEN_TTL_HOURS: '3'
+
+      CF_SANDBOX_R2_ACCOUNT_ID: ${{ vars.CF_SANDBOX_R2_ACCOUNT_ID }}
+
+      R2_SANDBOX_DEVEL_BUCKET: ${{ vars.R2_SANDBOX_DEVEL_BUCKET }}
+
+      R2_SANDBOX_STAGE_BUCKET: ${{ vars.R2_SANDBOX_STAGE_BUCKET }}
+
+      R2_SANDBOX_PROD_BUCKET: ${{ vars.R2_SANDBOX_PROD_BUCKET }}
+
+      R2_SANDBOX_DEVEL_PUBLIC_URL: ${{ vars.R2_SANDBOX_DEVEL_PUBLIC_URL }}
+
+      R2_SANDBOX_STAGE_PUBLIC_URL: ${{ vars.R2_SANDBOX_STAGE_PUBLIC_URL }}
+
+      R2_SANDBOX_PROD_PUBLIC_URL: ${{ vars.R2_SANDBOX_PROD_PUBLIC_URL }}
+
+      CF_SANDBOX_R2_TOKEN_MINTER: ${{ (inputs.mode == 'dry-run' || inputs.mode == 'canary' || inputs.mode == 'bootstrap' || inputs.mode == 'promote') && secrets.CF_SANDBOX_R2_TOKEN_MINTER || '' }}
+
+      GH_TOKEN: ${{ (inputs.mode == 'bootstrap' || inputs.mode == 'promote' || inputs.mode == 'rollback') && secrets.SANDBOX_R2_ROTATOR_GITHUB_TOKEN || '' }}
+
+      CURRENT_R2_KEY_ID: ${{ (inputs.mode == 'verify-live' || inputs.mode == 'promote' || inputs.mode == 'rollback') && secrets.SANDBOX_R2_NONPROD_KEY_ID || '' }}
+
+      CURRENT_R2_ACCESS_KEY: ${{ (inputs.mode == 'verify-live' || inputs.mode == 'promote' || inputs.mode == 'rollback') && secrets.SANDBOX_R2_NONPROD_ACCESS_KEY || '' }}
+
+      R2_PREVIOUS_CREDENTIALS: ${{ inputs.mode == 'rollback' && secrets.SANDBOX_R2_NONPROD_PREVIOUS_CREDENTIALS || '' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run personal R2 sandbox operation
+        run: bash scripts/r2-personal-sandbox-rotation.sh
+
+
+  production:
+    needs: nonprod
+
+    if: >-
+      ${{ always() &&
+        (inputs.scope == 'production' ||
+        (inputs.scope == 'all' && needs.nonprod.result == 'success')) }}
+
+    name: ${{ inputs.mode }} (production)
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 30
+
+    concurrency:
+      group: personal-r2-sandbox-credentials
+      cancel-in-progress: false
+
+    env:
+      R2_SANDBOX_MODE: ${{ inputs.mode }}
+
+      R2_SANDBOX_SCOPE: production
+
+      R2_SANDBOX_TOKEN_TTL_HOURS: '3'
+
+      CF_SANDBOX_R2_ACCOUNT_ID: ${{ vars.CF_SANDBOX_R2_ACCOUNT_ID }}
+
+      R2_SANDBOX_DEVEL_BUCKET: ${{ vars.R2_SANDBOX_DEVEL_BUCKET }}
+
+      R2_SANDBOX_STAGE_BUCKET: ${{ vars.R2_SANDBOX_STAGE_BUCKET }}
+
+      R2_SANDBOX_PROD_BUCKET: ${{ vars.R2_SANDBOX_PROD_BUCKET }}
+
+      R2_SANDBOX_DEVEL_PUBLIC_URL: ${{ vars.R2_SANDBOX_DEVEL_PUBLIC_URL }}
+
+      R2_SANDBOX_STAGE_PUBLIC_URL: ${{ vars.R2_SANDBOX_STAGE_PUBLIC_URL }}
+
+      R2_SANDBOX_PROD_PUBLIC_URL: ${{ vars.R2_SANDBOX_PROD_PUBLIC_URL }}
+
+      CF_SANDBOX_R2_TOKEN_MINTER: ${{ (inputs.mode == 'dry-run' || inputs.mode == 'canary' || inputs.mode == 'bootstrap' || inputs.mode == 'promote') && secrets.CF_SANDBOX_R2_TOKEN_MINTER || '' }}
+
+      GH_TOKEN: ${{ (inputs.mode == 'bootstrap' || inputs.mode == 'promote' || inputs.mode == 'rollback') && secrets.SANDBOX_R2_ROTATOR_GITHUB_TOKEN || '' }}
+
+      CURRENT_R2_KEY_ID: ${{ (inputs.mode == 'verify-live' || inputs.mode == 'promote' || inputs.mode == 'rollback') && secrets.SANDBOX_R2_PROD_KEY_ID || '' }}
+
+      CURRENT_R2_ACCESS_KEY: ${{ (inputs.mode == 'verify-live' || inputs.mode == 'promote' || inputs.mode == 'rollback') && secrets.SANDBOX_R2_PROD_ACCESS_KEY || '' }}
+
+      R2_PREVIOUS_CREDENTIALS: ${{ inputs.mode == 'rollback' && secrets.SANDBOX_R2_PROD_PREVIOUS_CREDENTIALS || '' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run personal R2 sandbox operation
+        run: bash scripts/r2-personal-sandbox-rotation.sh
