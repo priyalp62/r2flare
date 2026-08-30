@@ -221,8 +221,8 @@ assert_secret_names_absent() {
   names=$(
     gh secret list \
       --repo "$GITHUB_REPOSITORY" \
-      --limit 1000 |
-      awk '{print $1}'
+      --json name |
+      --jq '.[].name'
   )
 
   for expected_name in "$@"; do
