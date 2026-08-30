@@ -218,12 +218,7 @@ assert_secret_names_absent() {
   local expected_name
   local names
 
-  names=$(
-    gh secret list \
-      --repo "$GITHUB_REPOSITORY" \
-      --json name |
-      --jq '.[].name'
-  )
+  names=$(gh secret list --repo "$GITHUB_REPOSITORY" --json name --jq '.[].name')
 
   for expected_name in "$@"; do
     if grep -Fxq "$expected_name" <<<"$names"; then
